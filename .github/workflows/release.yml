@@ -1,0 +1,59 @@
+name: Build, Verify and Release yamdl_native
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install verification dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install "yandex-music[crypto]>=3.2.0"
+
+      - name: Verify plugin syntax and manifest
+        run: |
+          python -m py_compile yamdl_native.py
+          python - <<'PY_CHECK'
+          import json, sys
+          from pathlib import Path
+          man = json.loads(Path("manifest.json").read_text(encoding="utf-8"))
+          if int(man.get("api_version", 0)) != 1:
+              sys.exit("Error: api_version must be exactly 1")
+          if not man.get("plugin_version"):
+              sys.exit("Error: plugin_version is required")
+          print(f"Validated manifest: plugin_version={man['plugin_version']}, api_version={man['api_version']}")
+          PY_CHECK
+
+      - name: Generate SHA256SUMS
+        run: |
+          sha256sum yamdl_native.py manifest.json > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG_NAME="${GITHUB_REF_NAME}"
+          if [ -z "$TAG_NAME" ] || [ "$TAG_NAME" = "main" ]; then
+            TAG_NAME="v1.2.0"
+          fi
+          gh release create "$TAG_NAME" \
+            yamdl_native.py manifest.json SHA256SUMS \
+            --title "yamdl_native ${TAG_NAME}" \
+            --notes "Native Yandex Music plugin for Daily Discovery (PLUGIN_API_VERSION = 1). Verified lossless downloading with in-memory stream decryption."
