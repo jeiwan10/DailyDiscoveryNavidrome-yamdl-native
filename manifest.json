@@ -2,7 +2,7 @@
   "name": "yamdl_native",
   "title": "Daily Discovery Native Yandex Music Plugin",
   "api_version": 1,
-  "plugin_version": "1.2.0",
+  "plugin_version": "1.3.0",
   "entrypoint": "yamdl_native.py",
   "target_project": "DailyDiscoveryNavidrome",
   "dependencies": [
@@ -17,6 +17,7 @@
     "in_memory_decryption",
     "proxy_support",
     "paced_download",
-    "cooperative_cancellation"
+    "cooperative_cancellation",
+    "skip_non_lossless_policy"
   ]
 }

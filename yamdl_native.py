@@ -32,7 +32,7 @@ from typing import Any, Callable
 from urllib.parse import urlsplit
 
 PLUGIN_API_VERSION = 1
-PLUGIN_VERSION = "1.2.0"
+PLUGIN_VERSION = "1.3.0"
 
 _ALLOWED_HOSTS = {
     "music.yandex.ru",
@@ -232,8 +232,13 @@ def _parse_url_tracks(client: Any, url: str) -> list[Any]:
         tracks = client.tracks([parts[1]]) or []
         return [t for t in tracks if t is not None]
 
-    if len(parts) >= 4 and parts[0] == "users" and parts[2] == "playlists" and parts[3].isdigit():
-        pl = client.users_playlists(int(parts[3]), parts[1])
+    if (len(parts) >= 4 and parts[0] == "users" and parts[2] == "playlists" and parts[3].isdigit()) or (
+        len(parts) >= 2 and parts[0] == "playlists" and hasattr(client, "playlist")
+    ):
+        if parts[0] == "playlists":
+            pl = client.playlist(parts[1])
+        else:
+            pl = client.users_playlists(int(parts[3]), parts[1])
         shorts = getattr(pl, "tracks", None) or []
         ids: list[str] = []
         for ts in shorts:
@@ -546,6 +551,7 @@ def download_url(
     progress_cb: Callable[[float, str, str], None] | None = None,
     log_fn: Callable[[str, str], None] | None = None,
     allow_lossy: bool = False,
+    skip_non_lossless: bool = False,
 ) -> tuple[bool, str, list[str]]:
     """
     Main entrypoint called by Daily Discovery (PLUGIN_API_VERSION = 1).
@@ -657,7 +663,7 @@ def download_url(
                     break
                 err_detail = res_path_or_err
                 # Fast-stop on first non-lossless track to ask user confirmation in UI
-                if not allow_lossy and ok_count == 0 and idx == 1 and "non-lossless" in err_detail:
+                if not allow_lossy and not skip_non_lossless and ok_count == 0 and idx == 1 and "non-lossless" in err_detail:
                     short_r = f"{meta['track_artist']} - {meta['title']}: {err_detail}"[:180]
                     _log(log_fn, f"[yamdl_native] First track has no lossless; requesting user confirmation ({short_r})", "WARN", secrets_list)
                     return False, f"lossless_unavailable_confirm:{short_r}", saved_files
