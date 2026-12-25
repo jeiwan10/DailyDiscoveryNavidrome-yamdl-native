@@ -30,19 +30,41 @@ jobs:
         run: |
           python -m py_compile yamdl_native.py
           python - <<'PY_CHECK'
-          import json, sys
+          import json, os, sys
           from pathlib import Path
           man = json.loads(Path("manifest.json").read_text(encoding="utf-8"))
           if int(man.get("api_version", 0)) != 1:
               sys.exit("Error: api_version must be exactly 1")
-          if not man.get("plugin_version"):
+          pver = str(man.get("plugin_version") or "").strip()
+          if not pver:
               sys.exit("Error: plugin_version is required")
-          print(f"Validated manifest: plugin_version={man['plugin_version']}, api_version={man['api_version']}")
+          if man.get("target_project") != "DailyDiscoveryNavidrome":
+              sys.exit("Error: target_project must be DailyDiscoveryNavidrome")
+          if man.get("entrypoint") != "yamdl_native.py":
+              sys.exit("Error: entrypoint must be yamdl_native.py")
+          ref_name = os.environ.get("GITHUB_REF_NAME", "").strip()
+          if ref_name.startswith("v") and ref_name != f"v{pver}":
+              sys.exit(f"Error: git tag '{ref_name}' does not match manifest plugin_version 'v{pver}'")
+          print(f"Validated manifest: plugin_version={pver}, api_version={man['api_version']}")
           PY_CHECK
 
-      - name: Generate SHA256SUMS
+      - name: Package release archives and generate SHA256SUMS
         run: |
-          sha256sum yamdl_native.py manifest.json > SHA256SUMS
+          TAG_NAME="${GITHUB_REF_NAME}"
+          if [ -z "$TAG_NAME" ] || [ "$TAG_NAME" = "main" ]; then
+            TAG_NAME="v$(python3 -c 'import json; print(json.load(open("manifest.json"))["plugin_version"])')"
+          fi
+          ARCHIVE_BASE="yamdl_native-${TAG_NAME}"
+          mkdir -p "$ARCHIVE_BASE"
+          cp -a yamdl_native.py manifest.json README.md "$ARCHIVE_BASE/"
+          [ -f LICENSE ] && cp -a LICENSE "$ARCHIVE_BASE/"
+          [ -f SECURITY.md ] && cp -a SECURITY.md "$ARCHIVE_BASE/"
+
+          tar -czf "${ARCHIVE_BASE}.tar.gz" "$ARCHIVE_BASE"
+          zip -rq "${ARCHIVE_BASE}.zip" "$ARCHIVE_BASE"
+          rm -rf "$ARCHIVE_BASE"
+
+          sha256sum yamdl_native.py manifest.json "${ARCHIVE_BASE}.tar.gz" "${ARCHIVE_BASE}.zip" > SHA256SUMS
           cat SHA256SUMS
 
       - name: Publish GitHub Release
@@ -51,9 +73,10 @@ jobs:
         run: |
           TAG_NAME="${GITHUB_REF_NAME}"
           if [ -z "$TAG_NAME" ] || [ "$TAG_NAME" = "main" ]; then
-            TAG_NAME="v1.2.0"
+            TAG_NAME="v$(python3 -c 'import json; print(json.load(open("manifest.json"))["plugin_version"])')"
           fi
+          ARCHIVE_BASE="yamdl_native-${TAG_NAME}"
           gh release create "$TAG_NAME" \
-            yamdl_native.py manifest.json SHA256SUMS \
+            yamdl_native.py manifest.json "${ARCHIVE_BASE}.tar.gz" "${ARCHIVE_BASE}.zip" SHA256SUMS \
             --title "yamdl_native ${TAG_NAME}" \
-            --notes "Native Yandex Music plugin for Daily Discovery (PLUGIN_API_VERSION = 1). Verified lossless downloading with in-memory stream decryption."
+            --notes "Native Yandex Music plugin for Daily Discovery (PLUGIN_API_VERSION = 1). Verified lossless downloading with mandatory ffprobe verification and in-memory stream decryption."

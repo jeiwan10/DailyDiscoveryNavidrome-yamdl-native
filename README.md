@@ -1,6 +1,6 @@
 # DailyDiscoveryNavidrome-yamdl-native 🎵
 
-A self-contained native **Yandex Music** downloader plugin for [Daily Discovery for Navidrome](https://github.com/jeiwan10/DailyDiscoveryNavidrome) (`PLUGIN_API_VERSION = 1`).
+A self-contained native **Yandex Music** downloader plugin for [Daily Discovery for Navidrome](https://github.com/jeiwan10/DailyDiscoveryNavidrome) (`PLUGIN_API_VERSION = 1`, `v1.3.1`).
 
 [English](#english) • [Русский](#-русский)
 
@@ -9,35 +9,35 @@ A self-contained native **Yandex Music** downloader plugin for [Daily Discovery 
 ## English
 
 ### What It Does
-This plugin provides an in-memory Yandex Music downloader built directly on top of `yandex-music-api` (>= 3.2.0):
-1. **Zero Credential Exposure:** Downloads and decrypts audio streams directly in Python process memory without passing `--token` via command-line arguments (`/proc/<pid>/cmdline`).
-2. **Strict Lossless by Default:** Requests verified lossless audio (`flac` / `flac-mp4` with `encraw` stream decryption).
-3. **Flexible Lossless Policies:** Supports `allow_lossy=True` (download max available quality: lossless or lossy), `skip_non_lossless=True` (skip tracks without FLAC in playlists), and interactive fast-stop confirmation (`lossless_unavailable_confirm`). Supports `/users/<owner>/playlists/<kind>` and `/playlists/<uuid>` links.
-4. **Tagging & Cover Art:** Embeds ID3/Vorbis tags and cover art losslessly via ffmpeg stream copy (`-c copy`).
-5. **Paced Downloads:** Implements randomized jitter pauses and batch pauses to prevent rate-limiting.
+This plugin provides a native Yandex Music downloader built directly on top of `yandex-music-api` (`>= 3.2.0`):
+1. **Zero `--token` in Process Args:** Credentials and `encraw` stream decryption stay inside Python process memory without passing `--token` via command-line arguments (`/proc/<pid>/cmdline`). Auxiliary media processes (`ffprobe`, `ffmpeg`) run with a sanitized environment without app secrets. *Note: temporary audio staging (`raw`, `final`, `cover`) uses `.yn_stage_*` under `outdir` on disk.*
+2. **Mandatory Stream Verification:** `get_capabilities()` requires **`ffprobe`** (`probe_ready=True`). Both lossless and lossy downloads are verified via `ffprobe` before acceptance (corrupt or non-audio files are rejected).
+3. **Flexible Lossless Policies & Typed Results:** Supports `allow_lossy=True`, `skip_non_lossless=True`, and single-prompt `ask` mode on **any** track index with `resume_from_idx` (no re-downloading of completed tracks). Uses typed error states (`ok`, `lossless_unavailable`, `auth_error`, `network_error`, `invalid_media`, `missing_dependency`, `cancelled`) and reports separate `lossless` / `lossy` / `skipped` / `failed` counts. Supports `/users/<owner>/playlists/<kind>` and `/playlists/<uuid>` links.
+4. **Tagging & Cover Art:** Embeds ID3/Vorbis tags and cover art losslessly via `ffmpeg` stream copy (`-c copy`). If `ffmpeg` is missing, verified raw audio is saved with an explicit warning (`tag_ready=False`).
+5. **Paced Downloads & Cancellable Helpers:** Implements randomized jitter pauses, batch pauses, and cancellable `Popen` subprocess execution for `ffprobe`/`ffmpeg` with bounded output.
 6. **Encrypted Proxy Support:** Routes traffic through per-user HTTP/SOCKS5 proxies configured in Daily Discovery.
 
 ### Compatibility & Requirements
 - **Daily Discovery:** `>= 2.0.0`
 - **Python:** `>= 3.10`
 - **Python packages:** `yandex-music[crypto]>=3.2.0`, `cryptography>=42.0.0`
-- **System binaries:** `ffmpeg`, `ffprobe`
+- **System binaries:** `ffprobe` (**required** for stream verification), `ffmpeg` (recommended for remuxing/tags/cover)
 
 ### Installation
-Daily Discovery's installer (`install.sh`) automatically fetches, verifies via `SHA256SUMS`, and installs this plugin into `/opt/daily_discovery/plugins/yamdl_native.py`.
+Daily Discovery's installer (`install.sh`) automatically fetches, verifies both `yamdl_native.py` and `manifest.json` via `SHA256SUMS`, validates manifest fields (`api_version`, `plugin_version`, `target_project`, `entrypoint`), checks dependencies, and installs this plugin into `/opt/daily_discovery/plugins/yamdl-native/yamdl_native.py`.
 
 ---
 
 ## 🇷🇺 Русский
 
 ### Назначение
-Самодостаточный плагин прямой загрузки треков Яндекс.Музыки для Daily Discovery (`PLUGIN_API_VERSION = 1`) на базе `yandex-music-api` (>= 3.2.0):
-1. **Безопасность токена:** Загрузка и расшифровка потоков происходят в оперативной памяти Python без передачи `--token` в аргументах командной строки (`/proc/<pid>/cmdline`).
-2. **Строгий Lossless по умолчанию:** Запрашивает исключительно подтверждённые lossless-потоки (`flac` / `flac-mp4` с расшифровкой `encraw`).
-3. **Гибкая политика Lossless:** Поддерживает флаги `allow_lossy=True` (максимальное доступное качество: lossless или lossy), `skip_non_lossless=True` (пропуск треков без FLAC в плейлистах) и быстрый запрос подтверждения на первом треке (`lossless_unavailable_confirm`). Поддерживаются ссылки `/users/<owner>/playlists/<kind>` и `/playlists/<uuid>`.
-4. **Теги и обложки:** Прописывает метаданные и обложку через ffmpeg без перекодирования звука (`-c copy`).
-5. **Размеренное скачивание:** Защищает от rate-limit при помощи рандомизированных пауз между треками и пачками.
+Самодостаточный нативный плагин загрузки треков Яндекс.Музыки для Daily Discovery (`PLUGIN_API_VERSION = 1`, `v1.3.1`) на базе `yandex-music-api` (`>= 3.2.0`):
+1. **Без `--token` в аргументах CLI:** Токены и расшифровка `encraw`-потоков выполняются в оперативной памяти Python без передачи `--token` в `/proc/<pid>/cmdline`. Вызовы `ffprobe`/`ffmpeg` запускаются с очищенным окружением без секретов `.env`. *Примечание: временные медиафайлы (`raw`, `final`, `cover`) сохраняются в `.yn_stage_*` внутри `outdir` на диске.*
+2. **Обязательная проверка аудиопотока:** `get_capabilities()` требует наличия **`ffprobe`** (`probe_ready=True`). И lossless-, и lossy-файлы проверяются через `ffprobe` (повреждённые или не-аудио файлы отклоняются).
+3. **Гибкая политика качества и типизированные ошибки:** Поддерживаются `allow_lossy=True`, `skip_non_lossless=True` и однократный запрос подтверждения на **любом** индексе трека с продолжением по `resume_from_idx`. Ошибки классифицируются (`ok`, `lossless_unavailable`, `auth_error`, `network_error`, `invalid_media`, `missing_dependency`, `cancelled`), а итоговый лог раздельно считает `lossless`, `lossy`, `skipped` и `failed`. Поддерживаются ссылки `/users/<owner>/playlists/<kind>` и `/playlists/<uuid>`.
+4. **Теги и обложки:** Прописывает метаданные и обложку через `ffmpeg` без перекодирования звука (`-c copy`). Если `ffmpeg` отсутствует, сохраняется проверенный исходный файл с явным предупреждением (`tag_ready=False`).
+5. **Размеренное скачивание и отмена:** Рандомизированные паузы между треками/пачками и прерываемый запуск `ffprobe`/`ffmpeg` по `cancel_event` с ограничением размера вывода.
 6. **Поддержка прокси:** Работает с персональными HTTP/SOCKS5 прокси, настроенными в веб-панели.
 
 ### Установка
-Установщик Daily Discovery (`install.sh`) автоматически скачивает, сверяет контрольные суммы `SHA256SUMS` и размещает плагин по пути `/opt/daily_discovery/plugins/yamdl_native.py`.
+Установщик Daily Discovery (`install.sh`) автоматически скачивает, сверяет оба файла (`yamdl_native.py` и `manifest.json`) по `SHA256SUMS`, проверяет поля манифеста (`api_version`, `plugin_version`, `target_project`, `entrypoint`), зависимости и размещает плагин по пути `/opt/daily_discovery/plugins/yamdl-native/yamdl_native.py`.

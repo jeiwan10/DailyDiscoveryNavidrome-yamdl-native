@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """
-Self-contained STRICT LOSSLESS native Yandex Music plugin for Daily Discovery.
+Self-contained native Yandex Music plugin for Daily Discovery (PLUGIN_API_VERSION = 1).
 
 Targets MarshalX/yandex-music-api >= 3.2.0 (with cryptography for encraw).
-Downloads ONLY verified lossless audio streams (flac / flac-mp4 / alac / pcm).
-Never falls back to lossy MP3/AAC; returns explicit diagnostic reasons instead.
+Requires ffprobe for mandatory stream verification; ffmpeg is used for lossless remux & tagging.
+Downloads and decrypts streams in RAM without passing --token in /proc/<pid>/cmdline.
 
 Companion repository:
   https://github.com/jeiwan10/DailyDiscoveryNavidrome-yamdl-native
@@ -19,10 +19,12 @@ from __future__ import annotations
 import contextlib
 import errno
 import importlib.metadata
+import json
 import os
 import random
 import re
 import shutil
+import signal
 import subprocess
 import tempfile
 import threading
@@ -32,7 +34,7 @@ from typing import Any, Callable
 from urllib.parse import urlsplit
 
 PLUGIN_API_VERSION = 1
-PLUGIN_VERSION = "1.3.0"
+PLUGIN_VERSION = "1.3.1"
 
 _ALLOWED_HOSTS = {
     "music.yandex.ru",
@@ -41,12 +43,28 @@ _ALLOWED_HOSTS = {
     "music.yandex.kz",
 }
 _LOSSLESS_API_CODECS = {"flac", "flac-mp4", "alac", "alac-mp4", "wav", "ape", "wv", "pcm"}
-_LOSSLESS_FFPROBE_CODECS = {"flac", "alac", "wavpack", "ape", "tta"}
+_LOSSLESS_FFPROBE_CODECS = {
+    "flac", "alac", "wavpack", "ape", "tta", "wmalossless", "tak", "shorten", "truehd", "mlp"
+}
+_LOSSY_FFPROBE_CODECS = {
+    "mp3", "aac", "vorbis", "opus", "wmav1", "wmav2", "ac3", "eac3", "speex", "amr_nb", "amr_wb", "mp2"
+}
 _WIN_BAD_CHARS_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f\x7f]+')
 _WIN_RESERVED_RE = re.compile(
     r"^(?:CON|PRN|AUX|NUL|COM[1-9\u00b9\u00b2\u00b3]|LPT[1-9\u00b9\u00b2\u00b3])$",
     re.IGNORECASE,
 )
+
+
+def _sanitized_media_env() -> dict[str, str]:
+    env: dict[str, str] = {}
+    for key in ("PATH", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "TMPDIR"):
+        val = os.environ.get(key)
+        if val:
+            env[key] = val
+    env.setdefault("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
+    env.setdefault("LANG", "C.UTF-8")
+    return env
 
 
 def _safe_component(val: str, fallback: str = "Unknown", max_len: int = 140) -> str:
@@ -100,6 +118,84 @@ def _sleep_interruptible(seconds: float, cancel_event: threading.Event | None) -
     return False
 
 
+def _run_cancellable_cmd(
+    cmd: list[str],
+    *,
+    timeout: int = 30,
+    cancel_event: threading.Event | None = None,
+    max_output_bytes: int = 16384,
+) -> tuple[int, str, bool]:
+    """Runs local media helper with sanitized env, pgid kill on cancel/timeout, and bounded output."""
+    proc = subprocess.Popen(
+        cmd,
+        env=_sanitized_media_env(),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
+    )
+    out_chunks: list[bytes] = []
+    err_chunks: list[bytes] = []
+
+    def _drain(pipe, sink: list[bytes]) -> None:
+        total = 0
+        try:
+            while True:
+                chunk = pipe.read(4096)
+                if not chunk:
+                    break
+                if total < max_output_bytes:
+                    keep = chunk[: max_output_bytes - total]
+                    sink.append(keep)
+                    total += len(keep)
+        except Exception:
+            pass
+
+    t_out = threading.Thread(target=_drain, args=(proc.stdout, out_chunks), daemon=True)
+    t_err = threading.Thread(target=_drain, args=(proc.stderr, err_chunks), daemon=True)
+    t_out.start()
+    t_err.start()
+
+    deadline = time.monotonic() + max(1, int(timeout))
+    cancelled = False
+    rc = -1
+    try:
+        while True:
+            polled = proc.poll()
+            if polled is not None:
+                rc = polled
+                break
+            if cancel_event is not None and cancel_event.is_set():
+                cancelled = True
+                with contextlib.suppress(OSError):
+                    os.killpg(proc.pid, signal.SIGTERM)
+                time.sleep(0.4)
+                if proc.poll() is None:
+                    with contextlib.suppress(OSError):
+                        os.killpg(proc.pid, signal.SIGKILL)
+                with contextlib.suppress(Exception):
+                    proc.wait(timeout=3)
+                rc = -2
+                break
+            if time.monotonic() >= deadline:
+                with contextlib.suppress(OSError):
+                    os.killpg(proc.pid, signal.SIGTERM)
+                time.sleep(0.4)
+                if proc.poll() is None:
+                    with contextlib.suppress(OSError):
+                        os.killpg(proc.pid, signal.SIGKILL)
+                with contextlib.suppress(Exception):
+                    proc.wait(timeout=3)
+                rc = -1
+                break
+            time.sleep(0.15)
+    finally:
+        t_out.join(timeout=2)
+        t_err.join(timeout=2)
+
+    stdout_txt = b"".join(out_chunks).decode("utf-8", errors="replace")
+    return rc, stdout_txt, cancelled
+
+
 def _move_unique_atomic(src: Path, dst_dir: Path, stem: str, suffix: str) -> Path:
     dst_dir.mkdir(parents=True, exist_ok=True)
     idx = 0
@@ -146,12 +242,13 @@ def _check_crypto() -> bool:
 
 
 def get_capabilities() -> dict[str, Any]:
-    """Reports plugin readiness to Daily Discovery before any download starts."""
+    """Reports split SDK / probe / tag / overall readiness before any download starts."""
     ym_ver = ""
-    has_lossless = False
+    sdk_ready = False
     has_crypto = _check_crypto()
     has_ffmpeg = shutil.which("ffmpeg") is not None
     has_ffprobe = shutil.which("ffprobe") is not None
+    reason = "ok"
     try:
         import yandex_music
         from yandex_music import Track
@@ -160,46 +257,31 @@ def get_capabilities() -> dict[str, Any]:
             ym_ver = importlib.metadata.version("yandex-music")
         except Exception:
             ym_ver = str(getattr(yandex_music, "__version__", "unknown"))
-        has_lossless = hasattr(Track, "get_file_info")
+        sdk_ready = hasattr(Track, "get_file_info")
+        if not sdk_ready:
+            reason = f"yandex-music {ym_ver} lacks Track.get_file_info (need >=3.2.0)"
     except ImportError:
-        return {
-            "ready": False,
-            "plugin_version": PLUGIN_VERSION,
-            "api_version": PLUGIN_API_VERSION,
-            "yandex_music_version": "",
-            "lossless": False,
-            "lossless_only": True,
-            "crypto": has_crypto,
-            "ffmpeg": has_ffmpeg,
-            "ffprobe": has_ffprobe,
-            "reason": "yandex-music package is not installed",
-        }
+        reason = "yandex-music package is not installed"
 
-    if not has_lossless:
-        return {
-            "ready": False,
-            "plugin_version": PLUGIN_VERSION,
-            "api_version": PLUGIN_API_VERSION,
-            "yandex_music_version": ym_ver,
-            "lossless": False,
-            "lossless_only": True,
-            "crypto": has_crypto,
-            "ffmpeg": has_ffmpeg,
-            "ffprobe": has_ffprobe,
-            "reason": f"yandex-music {ym_ver} lacks Track.get_file_info (need >=3.2.0)",
-        }
+    if sdk_ready and not has_ffprobe:
+        reason = "ffprobe binary is required for mandatory audio stream verification"
 
+    ready = bool(sdk_ready and has_ffprobe)
     return {
-        "ready": True,
+        "ready": ready,
+        "sdk_ready": sdk_ready,
+        "probe_ready": has_ffprobe,
+        "tag_ready": has_ffmpeg,
+        "crypto_ready": has_crypto,
         "plugin_version": PLUGIN_VERSION,
         "api_version": PLUGIN_API_VERSION,
         "yandex_music_version": ym_ver,
-        "lossless": True,
+        "lossless": ready,
         "lossless_only": True,
         "crypto": has_crypto,
         "ffmpeg": has_ffmpeg,
         "ffprobe": has_ffprobe,
-        "reason": "ok",
+        "reason": reason,
     }
 
 
@@ -303,36 +385,93 @@ def _extract_meta(track: Any) -> dict[str, Any]:
     }
 
 
-def _probe_audio_codec(path: Path) -> str | None:
-    """Returns lowercase ffprobe audio stream codec name, or None if ffprobe unavailable/failed."""
+def _probe_audio_codec(path: Path, cancel_event: threading.Event | None = None) -> str:
+    """Returns verified lowercase audio codec name, or '' if missing/fake/corrupt/cancelled."""
     if shutil.which("ffprobe") is None:
-        return None
+        return ""
     try:
-        proc = subprocess.run(
+        rc, stdout_txt, cancelled = _run_cancellable_cmd(
             [
                 "ffprobe",
                 "-v", "error",
                 "-select_streams", "a:0",
-                "-show_entries", "stream=codec_name",
-                "-of", "default=nw=1:nk=1",
+                "-show_entries", "stream=codec_name,sample_rate,channels,duration:format=duration",
+                "-of", "json",
                 str(path),
             ],
-            capture_output=True,
-            text=True,
             timeout=20,
+            cancel_event=cancel_event,
         )
-        if proc.returncode == 0:
-            codec = proc.stdout.strip().splitlines()
-            if codec and codec[0].strip():
-                return codec[0].strip().lower()
-        return ""
+        if cancelled or rc != 0 or not stdout_txt.strip():
+            return ""
+        info = json.loads(stdout_txt)
+        streams = info.get("streams") or []
+        if not streams or not isinstance(streams[0], dict):
+            return ""
+        st0 = streams[0]
+        codec = str(st0.get("codec_name") or "").strip().lower()
+        if not codec:
+            return ""
+        try:
+            sr = int(st0.get("sample_rate") or 0)
+            ch = int(st0.get("channels") or 0)
+        except (TypeError, ValueError):
+            return ""
+        if sr <= 0 or ch <= 0:
+            return ""
+
+        # Verify actual audio data decoding (strictly rejects fake text/corrupted files)
+        if shutil.which("ffmpeg") is not None:
+            rc_dec, _, dec_cancelled = _run_cancellable_cmd(
+                [
+                    "ffmpeg",
+                    "-v", "error",
+                    "-xerror",
+                    "-i", str(path),
+                    "-t", "0.25",
+                    "-map", "0:a:0",
+                    "-f", "null",
+                    "-",
+                ],
+                timeout=20,
+                cancel_event=cancel_event,
+            )
+            if dec_cancelled or rc_dec != 0:
+                return ""
+        else:
+            rc_pkt, pkt_out, pkt_cancelled = _run_cancellable_cmd(
+                [
+                    "ffprobe",
+                    "-v", "error",
+                    "-select_streams", "a:0",
+                    "-read_intervals", "%+1",
+                    "-show_entries", "packet=size",
+                    "-of", "json",
+                    str(path),
+                ],
+                timeout=20,
+                cancel_event=cancel_event,
+            )
+            if pkt_cancelled or rc_pkt != 0 or not pkt_out.strip():
+                return ""
+            pkts = (json.loads(pkt_out).get("packets") or [])
+            if not pkts or sum(int(p.get("size") or 0) for p in pkts if isinstance(p, dict)) <= 0:
+                return ""
+        return codec
     except Exception:
         return ""
 
 
 def _is_lossless_ffprobe_codec(codec_name: str) -> bool:
     c = (codec_name or "").strip().lower()
-    return c in _LOSSLESS_FFPROBE_CODECS or c.startswith("pcm_")
+    return c in _LOSSLESS_FFPROBE_CODECS or c.startswith(("pcm_", "dsd_"))
+
+
+def _is_valid_audio_ffprobe_codec(codec_name: str) -> bool:
+    c = (codec_name or "").strip().lower()
+    if not c:
+        return False
+    return _is_lossless_ffprobe_codec(c) or c in _LOSSY_FFPROBE_CODECS
 
 
 def _raw_ext_for_api_codec(codec: str) -> str:
@@ -352,14 +491,32 @@ def _raw_ext_for_api_codec(codec: str) -> str:
     return ".bin"
 
 
-def _fetch_lossless_only(track: Any, stage_dir: Path, timeout: int, secrets_list: list[str]) -> tuple[bool, str, str]:
+def _classify_exception(exc: Exception, secrets_list: list[str]) -> tuple[str, str]:
+    msg = _redact(str(exc), secrets_list)[:160]
+    low = msg.lower()
+    if any(k in low for k in ("401", "403", "unauthorized", "forbidden", "invalid token", "invalid_token", "bad token", "token expired", "token is invalid")):
+        return "auth_error", msg
+    if any(k in low for k in ("429", "timed out", "timeout", "connection", "ssl", "temporary failure", "502", "503", "504")):
+        return "network_error", msg
+    return "network_error", msg
+
+
+def _fetch_lossless_only(
+    track: Any,
+    stage_dir: Path,
+    timeout: int,
+    secrets_list: list[str],
+    cancel_event: threading.Event | None = None,
+) -> tuple[str, str, str]:
     """
-    Strictly downloads a lossless stream via Track.get_file_info() (yandex-music >= 3.2.0).
-    Returns (ok, downloaded_path_or_error, api_codec).
-    NEVER falls back to hq / nq / aac / mp3!
+    Strictly downloads and ffprobe-verifies a lossless stream via Track.get_file_info().
+    Returns (status_code, downloaded_path_or_err, api_codec) where status_code is one of:
+      'ok' | 'lossless_unavailable' | 'auth_error' | 'network_error' | 'invalid_media' | 'missing_dependency' | 'cancelled'
     """
     if not hasattr(track, "get_file_info"):
-        return False, "yandex-music lacks Track.get_file_info (upgrade to >=3.2.0[crypto])", ""
+        return "missing_dependency", "yandex-music lacks Track.get_file_info (upgrade to >=3.2.0[crypto])", ""
+    if shutil.which("ffprobe") is None:
+        return "missing_dependency", "ffprobe binary is required for lossless verification", ""
 
     has_crypto = _check_crypto()
     attempts: list[tuple[list[str], str]] = []
@@ -373,8 +530,14 @@ def _fetch_lossless_only(track: Any, stage_dir: Path, timeout: int, secrets_list
 
     reasons: list[str] = []
     seen_attempts: set[tuple[tuple[str, ...], str]] = set()
+    saw_unavailable = False
+    saw_auth = False
+    saw_network = False
+    saw_invalid = False
 
     for codecs, transport in attempts:
+        if cancel_event is not None and cancel_event.is_set():
+            return "cancelled", "cancelled", ""
         akey = (tuple(codecs), transport)
         if akey in seen_attempts:
             continue
@@ -384,6 +547,7 @@ def _fetch_lossless_only(track: Any, stage_dir: Path, timeout: int, secrets_list
             fi = track.get_file_info(quality="lossless", codecs=codecs, transport=transport)
             if fi is None or getattr(fi, "download_info", None) is None:
                 reasons.append(f"{tag}: empty FileInfo")
+                saw_unavailable = True
                 continue
             di = fi.download_info
             api_codec = str(getattr(di, "codec", "") or "").strip().lower()
@@ -393,12 +557,14 @@ def _fetch_lossless_only(track: Any, stage_dir: Path, timeout: int, secrets_list
 
             if api_quality != "lossless" or api_codec not in _LOSSLESS_API_CODECS:
                 reasons.append(
-                    f"{tag}: server returned non-lossless (quality={api_quality or '?'}, codec={api_codec or '?'}, bitrate={api_bitrate})"
+                    f"{tag}: non-lossless (quality={api_quality or '?'}, codec={api_codec or '?'}, bitrate={api_bitrate})"
                 )
+                saw_unavailable = True
                 continue
 
             if api_transport == "encraw" and not (getattr(di, "key", None) or "").strip():
-                reasons.append(f"{tag}: encraw transport returned empty decryption key")
+                reasons.append(f"{tag}: empty encraw key")
+                saw_invalid = True
                 continue
 
             if api_transport == "encraw" and not has_crypto:
@@ -407,36 +573,135 @@ def _fetch_lossless_only(track: Any, stage_dir: Path, timeout: int, secrets_list
 
             raw_ext = _raw_ext_for_api_codec(api_codec)
             raw_path = stage_dir / f"raw_{os.urandom(3).hex()}{raw_ext}"
-
-            # Download (FileDownloadInfo.download auto-decrypts encraw!)
             di.download(str(raw_path), timeout=timeout)
+
+            if cancel_event is not None and cancel_event.is_set():
+                with contextlib.suppress(OSError):
+                    raw_path.unlink(missing_ok=True)
+                return "cancelled", "cancelled", ""
 
             if not raw_path.is_file() or raw_path.stat().st_size <= 4096:
                 reasons.append(f"{tag}: downloaded file missing or too small")
+                saw_invalid = True
                 with contextlib.suppress(OSError):
                     raw_path.unlink(missing_ok=True)
                 continue
 
-            # Verify actual audio stream codec via ffprobe (reject disguised lossy or corrupt decrypt)
-            probed = _probe_audio_codec(raw_path)
-            if probed == "":
-                reasons.append(f"{tag}: ffprobe could not parse stream (corrupt or failed encraw decrypt)")
+            probed = _probe_audio_codec(raw_path, cancel_event=cancel_event)
+            if cancel_event is not None and cancel_event.is_set():
+                with contextlib.suppress(OSError):
+                    raw_path.unlink(missing_ok=True)
+                return "cancelled", "cancelled", ""
+            if not probed:
+                reasons.append(f"{tag}: ffprobe could not parse audio stream")
+                saw_invalid = True
                 with contextlib.suppress(OSError):
                     raw_path.unlink(missing_ok=True)
                 continue
-            if probed is not None and not _is_lossless_ffprobe_codec(probed):
+            if not _is_lossless_ffprobe_codec(probed):
                 reasons.append(f"{tag}: ffprobe rejected non-lossless stream (codec={probed})")
+                saw_unavailable = True
                 with contextlib.suppress(OSError):
                     raw_path.unlink(missing_ok=True)
                 continue
 
-            return True, str(raw_path), api_codec
+            return "ok", str(raw_path), api_codec
         except Exception as exc:
-            reasons.append(f"{tag}: {_redact(str(exc), secrets_list)[:120]}")
+            kind, msg = _classify_exception(exc, secrets_list)
+            if kind == "auth_error":
+                saw_auth = True
+            else:
+                saw_network = True
+            reasons.append(f"{tag}: {msg[:120]}")
             continue
 
     summary = "; ".join(dict.fromkeys(reasons)) if reasons else "no lossless stream offered"
-    return False, f"lossless_unavailable ({summary})", ""
+    if saw_auth and not saw_unavailable:
+        return "auth_error", f"auth_error ({summary})", ""
+    if saw_network and not saw_unavailable and not saw_invalid:
+        return "network_error", f"network_error ({summary})", ""
+    if saw_unavailable:
+        return "lossless_unavailable", f"lossless_unavailable ({summary})", ""
+    if saw_invalid:
+        return "invalid_media", f"invalid_media ({summary})", ""
+    return "missing_dependency", f"missing_dependency ({summary})", ""
+
+
+def _fetch_lossy_best(
+    track: Any,
+    stage_dir: Path,
+    timeout: int,
+    secrets_list: list[str],
+    cancel_event: threading.Event | None = None,
+) -> tuple[str, str, str]:
+    """Downloads max available lossy stream and validates real audio codec via ffprobe."""
+    if shutil.which("ffprobe") is None:
+        return "missing_dependency", "ffprobe binary is required", ""
+
+    has_crypto = _check_crypto()
+    lossy_attempts: list[tuple[str, list[str], str]] = []
+    if has_crypto:
+        lossy_attempts.extend([
+            ("hq", ["aac-mp4", "aac", "mp3"], "encraw"),
+            ("nq", ["aac-mp4", "aac", "mp3"], "encraw"),
+        ])
+    lossy_attempts.extend([
+        ("hq", ["aac-mp4", "aac", "mp3"], "raw"),
+        ("nq", ["mp3", "aac"], "raw"),
+    ])
+
+    reasons: list[str] = []
+    saw_auth = False
+    for q_lvl, c_list, tr_mode in lossy_attempts:
+        if cancel_event is not None and cancel_event.is_set():
+            return "cancelled", "cancelled", ""
+        try:
+            fi_l = track.get_file_info(quality=q_lvl, codecs=c_list, transport=tr_mode)
+            di_l = getattr(fi_l, "download_info", None) if fi_l is not None else None
+            if di_l is None:
+                continue
+            c_l = str(getattr(di_l, "codec", "") or "mp3").strip().lower()
+            ext_l = ".m4a" if ("mp4" in c_l or "aac" in c_l) else ".mp3"
+            raw_l = stage_dir / f"raw_lossy_{os.urandom(3).hex()}{ext_l}"
+            di_l.download(str(raw_l), timeout=timeout)
+            if not raw_l.is_file() or raw_l.stat().st_size <= 4096:
+                with contextlib.suppress(OSError):
+                    raw_l.unlink(missing_ok=True)
+                continue
+            probed = _probe_audio_codec(raw_l, cancel_event=cancel_event)
+            if not _is_valid_audio_ffprobe_codec(probed):
+                reasons.append(f"{q_lvl}/{tr_mode}: ffprobe rejected invalid audio ({probed or 'unparseable'})")
+                with contextlib.suppress(OSError):
+                    raw_l.unlink(missing_ok=True)
+                continue
+            return "ok", str(raw_l), c_l
+        except Exception as exc:
+            kind, msg = _classify_exception(exc, secrets_list)
+            if kind == "auth_error":
+                saw_auth = True
+            reasons.append(f"{q_lvl}/{tr_mode}: {msg[:100]}")
+
+    if cancel_event is not None and cancel_event.is_set():
+        return "cancelled", "cancelled", ""
+
+    try:
+        raw_m = stage_dir / f"raw_lossy_{os.urandom(3).hex()}.mp3"
+        track.download(str(raw_m), codec="mp3", bitrate_in_kbps=320)
+        if raw_m.is_file() and raw_m.stat().st_size > 4096:
+            probed = _probe_audio_codec(raw_m, cancel_event=cancel_event)
+            if _is_valid_audio_ffprobe_codec(probed):
+                return "ok", str(raw_m), "mp3"
+            with contextlib.suppress(OSError):
+                raw_m.unlink(missing_ok=True)
+            reasons.append("legacy_mp3: ffprobe rejected invalid audio")
+    except Exception as exc:
+        kind, msg = _classify_exception(exc, secrets_list)
+        if kind == "auth_error":
+            saw_auth = True
+        reasons.append(f"legacy_mp3: {msg[:100]}")
+
+    summary = "; ".join(dict.fromkeys(reasons)) if reasons else "no lossy stream available"
+    return ("auth_error" if saw_auth else "invalid_media"), summary, ""
 
 
 def _remux_and_tag(
@@ -445,10 +710,11 @@ def _remux_and_tag(
     cover_path: Path | None,
     meta: dict[str, Any],
     stage_dir: Path,
-) -> Path:
+    cancel_event: threading.Event | None = None,
+) -> tuple[Path, bool]:
     """
-    Losslessly remuxes stream (-c copy) into a standard container (.flac for flac / flac-mp4)
-    and attaches metadata tags + optional cover art. Zero audio re-encoding.
+    Losslessly remuxes stream (-c copy) and embeds tags + cover art.
+    Returns (final_path, tagged_ok).
     """
     src_codec = (api_codec or "").lower()
     if src_codec in ("flac", "flac-mp4"):
@@ -461,7 +727,7 @@ def _remux_and_tag(
         target_ext = audio_path.suffix
 
     if shutil.which("ffmpeg") is None:
-        return audio_path
+        return audio_path, False
 
     def _run_ffmpeg(ext: str, with_cover: bool) -> Path | None:
         out_path = stage_dir / f"final_{os.urandom(3).hex()}{ext}"
@@ -491,8 +757,8 @@ def _remux_and_tag(
                 cmd.extend(["-metadata", f"{k}={v}"])
         cmd.append(str(out_path))
         try:
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
-            if proc.returncode == 0 and out_path.is_file() and out_path.stat().st_size > 4096:
+            rc, _, cancelled = _run_cancellable_cmd(cmd, timeout=60, cancel_event=cancel_event)
+            if not cancelled and rc == 0 and out_path.is_file() and out_path.stat().st_size > 4096:
                 return out_path
         except Exception:
             pass
@@ -500,20 +766,17 @@ def _remux_and_tag(
             out_path.unlink(missing_ok=True)
         return None
 
-    # 1. Preferred: target container (.flac for flac & flac-mp4) with tags + cover
     res = _run_ffmpeg(target_ext, with_cover=True)
     if res is not None:
-        return res
-    # 2. Retry without cover (some FLAC/MP4 covers fail strict muxing)
+        return res, True
     res = _run_ffmpeg(target_ext, with_cover=False)
     if res is not None:
-        return res
-    # 3. For flac-mp4 fallback: keep lossless stream in .m4a container untouched
+        return res, True
     if src_codec == "flac-mp4":
         res = _run_ffmpeg(".m4a", with_cover=False)
         if res is not None:
-            return res
-    return audio_path
+            return res, True
+    return audio_path, False
 
 
 def _target_path(outdir: Path, meta: dict[str, Any], target_mode: str, folder_name: str) -> tuple[Path, str]:
@@ -552,15 +815,15 @@ def download_url(
     log_fn: Callable[[str, str], None] | None = None,
     allow_lossy: bool = False,
     skip_non_lossless: bool = False,
+    resume_from_idx: int = 1,
 ) -> tuple[bool, str, list[str]]:
-    """
-    Main entrypoint called by Daily Discovery (PLUGIN_API_VERSION = 1).
-    Strictly downloads LOSSLESS audio only; never falls back to lossy MP3/AAC.
-    """
+    """Main entrypoint called by Daily Discovery (PLUGIN_API_VERSION = 1)."""
     secrets_list = [s for s in (token, proxy) if s]
     caps = get_capabilities()
     if not caps.get("ready"):
         return False, str(caps.get("reason") or "plugin_not_ready"), []
+    if not caps.get("tag_ready"):
+        _log(log_fn, "[yamdl_native] Warning: ffmpeg missing; tracks will be verified via ffprobe but saved without remux/tags", "WARN", secrets_list)
 
     out_path = Path(outdir)
     out_path.mkdir(parents=True, exist_ok=True)
@@ -576,78 +839,82 @@ def download_url(
         return False, "No audio files were downloaded", []
 
     total = len(tracks)
-    ok_count = 0
+    start_idx = max(1, int(resume_from_idx))
+    lossless_count = 0
+    lossy_count = 0
+    skipped_count = 0
     fail_count = 0
     last_err_reason = ""
     saved_files: list[str] = []
+    t_timeout = max(15, int(track_timeout))
 
+    policy_lbl = "allow_lossy" if allow_lossy else ("skip_non_lossless" if skip_non_lossless else "ask_once")
     _log(
         log_fn,
-        f"[yamdl_native v{PLUGIN_VERSION}] Strict LOSSLESS download started: {total} track(s), delay={delay_min:.1f}-{delay_max:.1f}s, batch={batch_size}",
+        f"[yamdl_native v{PLUGIN_VERSION}] Download started: {total} track(s), start_idx={start_idx}, policy={policy_lbl}, delay={delay_min:.1f}-{delay_max:.1f}s, batch={batch_size}",
         "INFO",
         secrets_list,
     )
 
     for idx, track in enumerate(tracks, 1):
+        if idx < start_idx:
+            continue
         if cancel_event is not None and cancel_event.is_set():
-            _log(log_fn, f"[yamdl_native] Cancelled at {idx - 1}/{total} (ok={ok_count}, failed={fail_count})", "WARN", secrets_list)
+            _log(log_fn, f"[yamdl_native] Cancelled at {idx - 1}/{total} (lossless={lossless_count}, lossy={lossy_count}, failed={fail_count})", "WARN", secrets_list)
             return False, "cancelled", saved_files
 
         meta = _extract_meta(track)
         if progress_cb is not None:
             pct = 15.0 + ((idx - 1) / max(1, total)) * 65.0
             with contextlib.suppress(Exception):
-                progress_cb(pct, "downloading", f"yamdl_native {idx}/{total} (ok={ok_count}, err={fail_count})")
+                progress_cb(pct, "downloading", f"yamdl_native {idx}/{total} (flac={lossless_count}, lossy={lossy_count}, err={fail_count})")
 
         stage = Path(tempfile.mkdtemp(prefix=".yn_stage_", dir=str(out_path)))
         success = False
+        is_lossy_track = False
+        is_skipped_track = False
         err_detail = ""
         try:
             for attempt in range(2):
                 if cancel_event is not None and cancel_event.is_set():
                     return False, "cancelled", saved_files
-                ok_dl, res_path_or_err, api_codec = _fetch_lossless_only(
-                    track, stage, max(15, int(track_timeout)), secrets_list
+
+                st_code, res_payload, api_codec = _fetch_lossless_only(
+                    track, stage, t_timeout, secrets_list, cancel_event=cancel_event
                 )
-                if not ok_dl and allow_lossy and "non-lossless" in res_path_or_err:
-                    has_crypto = _check_crypto()
-                    lossy_attempts = []
-                    if has_crypto:
-                        lossy_attempts.extend([
-                            ("hq", ["aac-mp4", "aac", "mp3"], "encraw"),
-                            ("nq", ["aac-mp4", "aac", "mp3"], "encraw"),
-                        ])
-                    lossy_attempts.extend([
-                        ("hq", ["aac-mp4", "aac", "mp3"], "raw"),
-                        ("nq", ["mp3", "aac"], "raw"),
-                    ])
-                    for q_lvl, c_list, tr_mode in lossy_attempts:
-                        try:
-                            fi_l = track.get_file_info(quality=q_lvl, codecs=c_list, transport=tr_mode)
-                            di_l = getattr(fi_l, "download_info", None) if fi_l is not None else None
-                            if di_l is None:
-                                continue
-                            c_l = str(getattr(di_l, "codec", "") or "mp3").strip().lower()
-                            ext_l = ".m4a" if "mp4" in c_l or "aac" in c_l else ".mp3"
-                            raw_l = stage / f"raw_lossy_{os.urandom(3).hex()}{ext_l}"
-                            di_l.download(str(raw_l), timeout=max(15, int(track_timeout)))
-                            if raw_l.is_file() and raw_l.stat().st_size > 4096:
-                                ok_dl, res_path_or_err, api_codec = True, str(raw_l), c_l
-                                _log(log_fn, f"[yamdl_native] Downloaded max lossy fallback ({q_lvl}/{c_l}/{getattr(di_l, 'bitrate', '?')}kbps): {meta['track_artist']} - {meta['title']}", "INFO", secrets_list)
-                                break
-                        except Exception:
-                            continue
-                    if not ok_dl:
-                        try:
-                            raw_m = stage / f"raw_lossy_{os.urandom(3).hex()}.mp3"
-                            track.download(str(raw_m), codec="mp3", bitrate_in_kbps=320)
-                            if raw_m.is_file() and raw_m.stat().st_size > 4096:
-                                ok_dl, res_path_or_err, api_codec = True, str(raw_m), "mp3"
-                                _log(log_fn, f"[yamdl_native] Downloaded legacy MP3 320 fallback: {meta['track_artist']} - {meta['title']}", "INFO", secrets_list)
-                        except Exception as l_exc:
-                            res_path_or_err = f"lossy_fallback_failed: {_redact(str(l_exc), secrets_list)[:120]}" 
-                if ok_dl:
-                    audio_file = Path(res_path_or_err)
+                if st_code == "cancelled":
+                    return False, "cancelled", saved_files
+
+                if st_code == "lossless_unavailable":
+                    if allow_lossy:
+                        l_code, l_payload, l_codec = _fetch_lossy_best(
+                            track, stage, t_timeout, secrets_list, cancel_event=cancel_event
+                        )
+                        if l_code == "cancelled":
+                            return False, "cancelled", saved_files
+                        if l_code == "ok":
+                            st_code, res_payload, api_codec = "ok", l_payload, l_codec
+                            is_lossy_track = True
+                            _log(
+                                log_fn,
+                                f"[yamdl_native] Track {idx}/{total} downloaded in lossy ({api_codec}): {meta['track_artist']} - {meta['title']}",
+                                "INFO",
+                                secrets_list,
+                            )
+                        else:
+                            err_detail = f"lossy_fallback_failed ({l_code}): {l_payload}"
+                            break
+                    elif skip_non_lossless:
+                        is_skipped_track = True
+                        err_detail = res_payload
+                        break
+                    else:
+                        short_r = f"{meta['track_artist']} - {meta['title']}: {res_payload}"[:180]
+                        _log(log_fn, f"[yamdl_native] Track {idx}/{total} has no lossless; requesting user confirmation ({short_r})", "WARN", secrets_list)
+                        return False, f"lossless_unavailable_confirm:{idx}:{short_r}", saved_files
+
+                if st_code == "ok":
+                    audio_file = Path(res_payload)
                     cover_file: Path | None = None
                     if hasattr(track, "download_cover"):
                         with contextlib.suppress(Exception):
@@ -655,20 +922,21 @@ def download_url(
                             track.download_cover(str(c_cand), size="1000x1000")
                             if c_cand.is_file() and c_cand.stat().st_size > 0:
                                 cover_file = c_cand
-                    final_stage_audio = _remux_and_tag(audio_file, api_codec, cover_file, meta, stage)
+                    final_stage_audio, tagged_ok = _remux_and_tag(
+                        audio_file, api_codec, cover_file, meta, stage, cancel_event=cancel_event
+                    )
+                    if cancel_event is not None and cancel_event.is_set():
+                        return False, "cancelled", saved_files
+                    if not tagged_ok and caps.get("tag_ready"):
+                        _log(log_fn, f"[yamdl_native] Warning: ffmpeg remux/tagging failed for {meta['title']}; saved verified raw audio", "WARN", secrets_list)
                     dst_dir, base_stem = _target_path(out_path, meta, target_mode, folder_name)
                     dst = _move_unique_atomic(final_stage_audio, dst_dir, base_stem, final_stage_audio.suffix)
                     saved_files.append(str(dst))
                     success = True
                     break
-                err_detail = res_path_or_err
-                # Fast-stop on first non-lossless track to ask user confirmation in UI
-                if not allow_lossy and not skip_non_lossless and ok_count == 0 and idx == 1 and "non-lossless" in err_detail:
-                    short_r = f"{meta['track_artist']} - {meta['title']}: {err_detail}"[:180]
-                    _log(log_fn, f"[yamdl_native] First track has no lossless; requesting user confirmation ({short_r})", "WARN", secrets_list)
-                    return False, f"lossless_unavailable_confirm:{short_r}", saved_files
-                # Don't retry if Yandex explicitly returned non-lossless only
-                if "non-lossless" in err_detail or "cryptography package required" in err_detail:
+
+                err_detail = res_payload
+                if st_code in ("auth_error", "missing_dependency"):
                     break
                 if attempt == 0 and _sleep_interruptible(random.uniform(3.0, 8.0), cancel_event):
                     return False, "cancelled", saved_files
@@ -676,13 +944,24 @@ def download_url(
             shutil.rmtree(stage, ignore_errors=True)
 
         if success:
-            ok_count += 1
+            if is_lossy_track:
+                lossy_count += 1
+            else:
+                lossless_count += 1
+        elif is_skipped_track:
+            skipped_count += 1
+            _log(
+                log_fn,
+                f"[yamdl_native] Track {idx}/{total} SKIPPED (no lossless; policy=skip): {meta['track_artist']} - {meta['title']}",
+                "INFO",
+                secrets_list,
+            )
         else:
             fail_count += 1
             last_err_reason = err_detail
             _log(
                 log_fn,
-                f"[yamdl_native] Track {idx}/{total} SKIPPED/FAILED ({meta['track_artist']} - {meta['title']}): {err_detail}",
+                f"[yamdl_native] Track {idx}/{total} FAILED ({meta['track_artist']} - {meta['title']}): {err_detail}",
                 "WARN",
                 secrets_list,
             )
@@ -697,10 +976,20 @@ def download_url(
                 if _sleep_interruptible(random.uniform(delay_min, max(delay_min, delay_max)), cancel_event):
                     return False, "cancelled", saved_files
 
-    _log(log_fn, f"[yamdl_native] Finished: {ok_count} lossless downloaded, {fail_count} failed (total={total})", "INFO", secrets_list)
+    ok_count = lossless_count + lossy_count
+    _log(
+        log_fn,
+        f"[yamdl_native] Finished: {lossless_count} lossless, {lossy_count} lossy, {skipped_count} skipped, {fail_count} failed (total={total})",
+        "INFO",
+        secrets_list,
+    )
     if ok_count == 0:
-        reason_short = last_err_reason[:160] if last_err_reason else "no lossless stream available"
+        if skipped_count > 0 and fail_count == 0:
+            return False, f"lossless_unavailable_all_skipped (0/{total})", saved_files
+        reason_short = last_err_reason[:160] if last_err_reason else "no stream downloaded"
+        if start_idx > 1:
+            return False, f"resumed_no_more_tracks (0/{max(1, total - start_idx + 1)}): {reason_short}", saved_files
         return False, f"lossless_failed (0/{total}): {reason_short}", saved_files
-    if fail_count > 0:
+    if fail_count > 0 or skipped_count > 0:
         return True, f"partial:{ok_count}/{total}", saved_files
     return True, "ok", saved_files
