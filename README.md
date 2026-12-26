@@ -2,7 +2,7 @@
 
 A self-contained native **Yandex Music** downloader plugin for [Daily Discovery for Navidrome](https://github.com/jeiwan10/DailyDiscoveryNavidrome) (`PLUGIN_API_VERSION = 1`, `v1.3.1`).
 
-[English](#english) • [Русский](#-русский)
+[English](#english) • [Русский](#русский)
 
 ---
 
