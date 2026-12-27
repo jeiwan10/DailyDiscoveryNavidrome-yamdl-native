@@ -9,6 +9,6 @@
 Standard CLI downloaders (such as `yamdl`) receive authentication tokens as command-line arguments (`--token <value>`), exposing the plaintext token to other users on the host system via `/proc/<pid>/cmdline`.
 
 This plugin runs entirely inside the Daily Discovery process:
-- Authentication tokens exist strictly within RAM during API requests.
+- Authentication tokens exist strictly within RAM during API requests (temporary audio staging files `.yn_stage_*` use `outdir` on disk).
 - Decryption of `encraw` streams occurs in memory via `cryptography`.
 - External proxy credentials (`YAMDL_PROXY`) are supplied securely without shell argument leakage.

@@ -1,6 +1,6 @@
 # DailyDiscoveryNavidrome-yamdl-native 🎵
 
-A self-contained native **Yandex Music** downloader plugin for [Daily Discovery for Navidrome](https://github.com/jeiwan10/DailyDiscoveryNavidrome) (`PLUGIN_API_VERSION = 1`, `v1.3.1`).
+A self-contained native **Yandex Music** downloader plugin for [Daily Discovery for Navidrome](https://github.com/jeiwan10/DailyDiscoveryNavidrome) (`PLUGIN_API_VERSION = 1`, `v1.3.2`).
 
 [English](#english) • [Русский](#русский)
 
@@ -20,7 +20,7 @@ This plugin provides a native Yandex Music downloader built directly on top of `
 ### Compatibility & Requirements
 - **Daily Discovery:** `>= 2.0.0`
 - **Python:** `>= 3.10`
-- **Python packages:** `yandex-music[crypto]>=3.2.0`, `cryptography>=42.0.0`
+- **Python packages:** `yandex-music[crypto]>=3.2.0`, `cryptography>=44.0.0`
 - **System binaries:** `ffprobe` (**required** for stream verification), `ffmpeg` (recommended for remuxing/tags/cover)
 
 ### Installation
@@ -31,7 +31,7 @@ Daily Discovery's installer (`install.sh`) automatically fetches, verifies both 
 ## 🇷🇺 Русский
 
 ### Назначение
-Самодостаточный нативный плагин загрузки треков Яндекс.Музыки для Daily Discovery (`PLUGIN_API_VERSION = 1`, `v1.3.1`) на базе `yandex-music-api` (`>= 3.2.0`):
+Самодостаточный нативный плагин загрузки треков Яндекс.Музыки для Daily Discovery (`PLUGIN_API_VERSION = 1`, `v1.3.2`) на базе `yandex-music-api` (`>= 3.2.0`):
 1. **Без `--token` в аргументах CLI:** Токены и расшифровка `encraw`-потоков выполняются в оперативной памяти Python без передачи `--token` в `/proc/<pid>/cmdline`. Вызовы `ffprobe`/`ffmpeg` запускаются с очищенным окружением без секретов `.env`. *Примечание: временные медиафайлы (`raw`, `final`, `cover`) сохраняются в `.yn_stage_*` внутри `outdir` на диске.*
 2. **Обязательная проверка аудиопотока:** `get_capabilities()` требует наличия **`ffprobe`** (`probe_ready=True`). И lossless-, и lossy-файлы проверяются через `ffprobe` (повреждённые или не-аудио файлы отклоняются).
 3. **Гибкая политика качества и типизированные ошибки:** Поддерживаются `allow_lossy=True`, `skip_non_lossless=True` и однократный запрос подтверждения на **любом** индексе трека с продолжением по `resume_from_idx`. Ошибки классифицируются (`ok`, `lossless_unavailable`, `auth_error`, `network_error`, `invalid_media`, `missing_dependency`, `cancelled`), а итоговый лог раздельно считает `lossless`, `lossy`, `skipped` и `failed`. Поддерживаются ссылки `/users/<owner>/playlists/<kind>` и `/playlists/<uuid>`.

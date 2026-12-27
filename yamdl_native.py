@@ -34,7 +34,7 @@ from typing import Any, Callable
 from urllib.parse import urlsplit
 
 PLUGIN_API_VERSION = 1
-PLUGIN_VERSION = "1.3.1"
+PLUGIN_VERSION = "1.3.2"
 
 _ALLOWED_HOSTS = {
     "music.yandex.ru",
@@ -90,6 +90,8 @@ def _redact(text: str, secrets_list: list[str]) -> str:
     out = str(text or "")
     for sec in sorted({s for s in secrets_list if s and len(s) >= 6}, key=len, reverse=True):
         out = out.replace(sec, "<REDACTED>")
+    out = re.sub(r"((?:authorization|proxy-authorization)\s*[:=]\s*(?:bearer|token|oauth|basic)\s+)[^\s\"'<>]+", r"\1<REDACTED>", out, flags=re.IGNORECASE)
+    out = re.sub(r"(--token(?:=|\s+))[^\s\"'<>]+", r"\1<REDACTED>", out, flags=re.IGNORECASE)
     out = re.sub(r"\by0_[A-Za-z0-9_-]{16,}\b", "<REDACTED>", out)
     out = re.sub(r"((?:https?|socks5h?)://)[^/\s@:]+:[^/\s@]+@", r"\1<REDACTED>@", out, flags=re.IGNORECASE)
     return out
@@ -211,7 +213,7 @@ def _move_unique_atomic(src: Path, dst_dir: Path, stem: str, suffix: str) -> Pat
         except FileExistsError:
             continue
         except OSError as exc:
-            if exc.errno != errno.EXDEV:
+            if exc.errno not in (errno.EXDEV, errno.EPERM, errno.EMLINK, errno.EACCES):
                 raise
             tmp = dst_dir / f".yn_tmp_{os.getpid()}_{os.urandom(4).hex()}{suffix}"
             try:
@@ -277,7 +279,7 @@ def get_capabilities() -> dict[str, Any]:
         "api_version": PLUGIN_API_VERSION,
         "yandex_music_version": ym_ver,
         "lossless": ready,
-        "lossless_only": True,
+        "lossless_only": False,
         "crypto": has_crypto,
         "ffmpeg": has_ffmpeg,
         "ffprobe": has_ffprobe,
@@ -301,7 +303,14 @@ def _create_client(token: str, proxy: str, timeout: int):
 
 def _parse_url_tracks(client: Any, url: str) -> list[Any]:
     sp = urlsplit((url or "").strip())
-    if sp.scheme.lower() != "https" or (sp.hostname or "").lower() not in _ALLOWED_HOSTS:
+    if sp.scheme.lower() != "https" or sp.username is not None or sp.password is not None:
+        raise ValueError("Unsupported Yandex Music URL")
+    try:
+        if sp.port not in (None, 443):
+            raise ValueError("Unsupported Yandex Music URL port")
+    except ValueError as exc:
+        raise ValueError("Unsupported Yandex Music URL port") from exc
+    if (sp.hostname or "").lower() not in _ALLOWED_HOSTS:
         raise ValueError("Unsupported Yandex Music URL")
     parts = [p for p in sp.path.split("/") if p]
 
@@ -317,10 +326,14 @@ def _parse_url_tracks(client: Any, url: str) -> list[Any]:
     if (len(parts) >= 4 and parts[0] == "users" and parts[2] == "playlists" and parts[3].isdigit()) or (
         len(parts) >= 2 and parts[0] == "playlists" and hasattr(client, "playlist")
     ):
+        if not re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", parts[1]):
+            raise ValueError("Invalid Yandex Music playlist identifier")
         if parts[0] == "playlists":
             pl = client.playlist(parts[1])
         else:
             pl = client.users_playlists(int(parts[3]), parts[1])
+        if pl is None:
+            raise ValueError("Playlist not found or access denied")
         shorts = getattr(pl, "tracks", None) or []
         ids: list[str] = []
         for ts in shorts:
@@ -543,6 +556,7 @@ def _fetch_lossless_only(
             continue
         seen_attempts.add(akey)
         tag = f"{'+'.join(codecs)}/{transport}"
+        raw_path: Path | None = None
         try:
             fi = track.get_file_info(quality="lossless", codecs=codecs, transport=transport)
             if fi is None or getattr(fi, "download_info", None) is None:
@@ -607,11 +621,15 @@ def _fetch_lossless_only(
 
             return "ok", str(raw_path), api_codec
         except Exception as exc:
+            if raw_path is not None:
+                with contextlib.suppress(OSError):
+                    raw_path.unlink(missing_ok=True)
             kind, msg = _classify_exception(exc, secrets_list)
             if kind == "auth_error":
                 saw_auth = True
-            else:
-                saw_network = True
+                reasons.append(f"{tag}: {msg[:120]}")
+                break
+            saw_network = True
             reasons.append(f"{tag}: {msg[:120]}")
             continue
 
@@ -655,6 +673,7 @@ def _fetch_lossy_best(
     for q_lvl, c_list, tr_mode in lossy_attempts:
         if cancel_event is not None and cancel_event.is_set():
             return "cancelled", "cancelled", ""
+        raw_l: Path | None = None
         try:
             fi_l = track.get_file_info(quality=q_lvl, codecs=c_list, transport=tr_mode)
             di_l = getattr(fi_l, "download_info", None) if fi_l is not None else None
@@ -669,6 +688,10 @@ def _fetch_lossy_best(
                     raw_l.unlink(missing_ok=True)
                 continue
             probed = _probe_audio_codec(raw_l, cancel_event=cancel_event)
+            if cancel_event is not None and cancel_event.is_set():
+                with contextlib.suppress(OSError):
+                    raw_l.unlink(missing_ok=True)
+                return "cancelled", "cancelled", ""
             if not _is_valid_audio_ffprobe_codec(probed):
                 reasons.append(f"{q_lvl}/{tr_mode}: ffprobe rejected invalid audio ({probed or 'unparseable'})")
                 with contextlib.suppress(OSError):
@@ -676,11 +699,19 @@ def _fetch_lossy_best(
                 continue
             return "ok", str(raw_l), c_l
         except Exception as exc:
+            if raw_l is not None:
+                with contextlib.suppress(OSError):
+                    raw_l.unlink(missing_ok=True)
             kind, msg = _classify_exception(exc, secrets_list)
             if kind == "auth_error":
                 saw_auth = True
+                reasons.append(f"{q_lvl}/{tr_mode}: {msg[:100]}")
+                break
             reasons.append(f"{q_lvl}/{tr_mode}: {msg[:100]}")
 
+    if saw_auth:
+        summary = "; ".join(dict.fromkeys(reasons)) if reasons else "authentication rejected"
+        return "auth_error", summary, ""
     if cancel_event is not None and cancel_event.is_set():
         return "cancelled", "cancelled", ""
 
@@ -785,7 +816,7 @@ def _target_path(outdir: Path, meta: dict[str, Any], target_mode: str, folder_na
     a_artist = _safe_component(meta["album_artist"], "Unknown Artist")
     album = _safe_component(meta["album"], "Unknown Album")
     title = _safe_component(meta["title"], "track")
-    trk_prefix = f"{meta['track_num']:02d} " if meta["track_num"] > 0 else ""
+    trk_prefix = (f"{meta['disc_num']}-{meta['track_num']:02d} " if meta["disc_num"] > 1 else f"{meta['track_num']:02d} ") if meta["track_num"] > 0 else ""
 
     if custom_dir:
         return outdir / custom_dir, _safe_component(f"{trk_prefix}{t_artist} - {title}", title)
@@ -879,9 +910,16 @@ def download_url(
                 if cancel_event is not None and cancel_event.is_set():
                     return False, "cancelled", saved_files
 
-                st_code, res_payload, api_codec = _fetch_lossless_only(
-                    track, stage, t_timeout, secrets_list, cancel_event=cancel_event
-                )
+                if (fmt or "flac").strip().lower() == "mp3" and allow_lossy:
+                    st_code, res_payload, api_codec = _fetch_lossy_best(
+                        track, stage, t_timeout, secrets_list, cancel_event=cancel_event
+                    )
+                    if st_code == "ok":
+                        is_lossy_track = True
+                else:
+                    st_code, res_payload, api_codec = _fetch_lossless_only(
+                        track, stage, t_timeout, secrets_list, cancel_event=cancel_event
+                    )
                 if st_code == "cancelled":
                     return False, "cancelled", saved_files
 
@@ -920,8 +958,10 @@ def download_url(
                         with contextlib.suppress(Exception):
                             c_cand = stage / "cover.jpg"
                             track.download_cover(str(c_cand), size="1000x1000")
-                            if c_cand.is_file() and c_cand.stat().st_size > 0:
+                            if c_cand.is_file() and 0 < c_cand.stat().st_size <= 15 * 1024 * 1024:
                                 cover_file = c_cand
+                        if cancel_event is not None and cancel_event.is_set():
+                            return False, "cancelled", saved_files
                     final_stage_audio, tagged_ok = _remux_and_tag(
                         audio_file, api_codec, cover_file, meta, stage, cancel_event=cancel_event
                     )
